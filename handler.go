@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"mime"
 	"net"
 	"net/http"
 	"sync"
@@ -71,7 +72,7 @@ func (handler *Handler) ServeDNS(w dns.ResponseWriter, reqMsg *dns.Msg) {
 			reply.Answer = append(reply.Answer, &dns.A{
 				Hdr: dns.RR_Header{
 					Name:   question.Name,
-					Rrtype: dns.RcodeSuccess,
+					Rrtype: dns.TypeA,
 					Class:  dns.ClassINET,
 					Ttl:    300,
 				},
@@ -81,7 +82,7 @@ func (handler *Handler) ServeDNS(w dns.ResponseWriter, reqMsg *dns.Msg) {
 			reply.Answer = append(reply.Answer, &dns.AAAA{
 				Hdr: dns.RR_Header{
 					Name:   question.Name,
-					Rrtype: dns.RcodeSuccess,
+					Rrtype: dns.TypeAAAA,
 					Class:  dns.ClassINET,
 					Ttl:    300,
 				},
@@ -146,7 +147,7 @@ func (handler *Handler) ServeDNS(w dns.ResponseWriter, reqMsg *dns.Msg) {
 	}
 
 	if lastErr != nil {
-		slog.Error("failed to resolve query", "reason", err, "upstream", upstream)
+		slog.Error("failed to resolve query", "reason", lastErr, "upstream", upstream)
 		replyWithServerFailure(w, reqMsg)
 		return
 	}
@@ -184,6 +185,7 @@ func calcTTL(msg *dns.Msg, minTTL, maxTTL, negTTL int) int {
 	if msg == nil {
 		return 0
 	}
+
 	if msg.Rcode == dns.RcodeServerFailure ||
 		msg.Rcode == dns.RcodeFormatError ||
 		msg.Rcode == dns.RcodeRefused {
@@ -191,7 +193,7 @@ func calcTTL(msg *dns.Msg, minTTL, maxTTL, negTTL int) int {
 	}
 
 	// Negative or empty answer -> short TTL
-	if len(msg.Answer) == 0 {
+	if msg.Rcode != dns.RcodeSuccess || len(msg.Answer) == 0 {
 		if negTTL <= 0 {
 			return 0
 		}
@@ -288,12 +290,17 @@ func doRequest(ctx context.Context, client *http.Client, url string, payload []b
 		return nil, err
 	}
 
+	if mtype, _, _ := mime.ParseMediaType(response.Header.Get("content-type")); mtype != "application/dns-message" {
+		slog.Error("unsuported media type from upstream response", "mtype", mtype)
+		return nil, fmt.Errorf("unsuported media type from upstream response: %s", mtype)
+	}
+
 	defer func() {
 		_, _ = io.Copy(io.Discard, response.Body)
 		_ = response.Body.Close()
 	}()
 
-	if response.StatusCode != http.StatusOK {
+	if response.StatusCode < 200 || response.StatusCode >= 300 {
 		slog.Warn("upstream error status code", "code", response.StatusCode)
 		return nil, fmt.Errorf("status code error: %d", response.StatusCode)
 	}
@@ -301,7 +308,6 @@ func doRequest(ctx context.Context, client *http.Client, url string, payload []b
 	responseBuf, err := io.ReadAll(io.LimitReader(response.Body, 64<<10))
 	if err != nil {
 		slog.Error("error reading http response body", "reason", err)
-
 		return nil, err
 	}
 
